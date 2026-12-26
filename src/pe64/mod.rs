@@ -1259,7 +1259,9 @@ impl PE64 {
                 Ok(())
             }
             OpKind::Memory => {
-                if instruction.memory_index() != Register::None {
+                if instruction.memory_index() != Register::None
+                    && !is_runtime_handler_dispatch(&instruction, translations)
+                {
                     panic!(
                         "unexpected jump table at {:X}: {}",
                         instruction.ip(),
@@ -1405,5 +1407,188 @@ impl PE64 {
         });
 
         translations
+    }
+}
+
+/// iced-x86's decoder dispatches through runtime function-pointer tables:
+///
+/// ```text
+/// mov r9d, [rdx+4]
+/// shl r9, 4
+/// mov rcx, [rcx+r9+0x10]
+/// jmp qword ptr [rax+r9+8]
+/// ```
+/// and
+/// ```text
+/// mov eax, [r9+0x34]
+/// jmp qword ptr [r9+rax*8+0xb0]
+/// ```
+///
+/// The table base is a runtime pointer (a decoder/context object or function
+/// argument), not an address in the image. Compiler jump tables load their
+/// table base through a RIP-relative `lea` (or an absolute `mov r64, imm64`
+/// when rewriting a relative operand) and either use `jmp reg` (handled in the
+/// `OpKind::Register` arm above) or an indexed memory jmp; those still panic.
+fn is_runtime_handler_dispatch(instruction: &Instruction, translations: &[Translation]) -> bool {
+    let base = instruction.memory_base();
+    if base == Register::None || base == Register::RIP || base == Register::EIP {
+        // The table address is encoded directly in the instruction (absolute
+        // or RIP-relative): that is a compiler jump table.
+        return false;
+    }
+
+    let start = translations.len().saturating_sub(64);
+    let Some((write_index, write)) =
+        find_last_register_write(translations, start, translations.len(), base)
+    else {
+        // No local write: this is a function argument / runtime object pointer.
+        return true;
+    };
+
+    if is_static_address_load(&write) {
+        return false;
+    }
+
+    // Catch a compiler table whose base is copied from a nearby RIP-relative
+    // lea (`lea rdx, [rip+table]; mov rax, rdx; jmp [rax+rcx*8]`). Only look
+    // just before the copy so unrelated code cannot trip the check.
+    if write.mnemonic() == Mnemonic::Mov && write.op1_kind() == OpKind::Register {
+        let source = write.op1_register();
+        let copy_start = write_index.saturating_sub(4);
+        if let Some((_, source_write)) =
+            find_last_register_write(translations, copy_start, write_index, source)
+        {
+            if is_static_address_load(&source_write) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn find_last_register_write(
+    translations: &[Translation],
+    start: usize,
+    end: usize,
+    register: Register,
+) -> Option<(usize, Instruction)> {
+    for index in (start..end).rev() {
+        let instruction = translations[index].instruction();
+        if writes_register(instruction, register) {
+            return Some((index, instruction));
+        }
+    }
+    None
+}
+
+fn writes_register(instruction: Instruction, register: Register) -> bool {
+    if instruction.op0_kind() != OpKind::Register || instruction.op0_register() != register {
+        return false;
+    }
+
+    !matches!(
+        instruction.mnemonic(),
+        Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::Push
+            | Mnemonic::Jmp
+            | Mnemonic::Call
+            | Mnemonic::Nop
+            | Mnemonic::Int3
+            | Mnemonic::Ret
+            | Mnemonic::Bt
+    )
+}
+
+fn is_static_address_load(instruction: &Instruction) -> bool {
+    (instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand())
+        || (instruction.code() == Code::Mov_r64_imm64
+            && instruction.op1_kind() == OpKind::Immediate64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Vec<Instruction> {
+        let mut decoder = Decoder::new(64, bytes, DecoderOptions::NONE);
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            instructions.push(decoder.decode());
+        }
+        instructions
+    }
+
+    fn wrap(instructions: &[Instruction]) -> Vec<Translation> {
+        instructions
+            .iter()
+            .cloned()
+            .map(|instruction| Translation::Default(DefaultTranslation::new(instruction)))
+            .collect()
+    }
+
+    #[test]
+    fn allows_iced_runtime_handler_dispatch() {
+        let bytes = [
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0x44, 0x8b, 0x4a, 0x04, // mov r9d, [rdx+4]
+            0x49, 0xc1, 0xe1, 0x04, // shl r9, 4
+            0x4a, 0x8b, 0x4c, 0x09, 0x10, // mov rcx, [rcx+r9+0x10]
+            0x4a, 0xff, 0x64, 0x08, 0x08, // jmp qword ptr [rax+r9+8]
+        ];
+        let instructions = decode(&bytes);
+        assert_eq!(instructions.len(), 5);
+        let translations = wrap(&instructions[..4]);
+        assert!(is_runtime_handler_dispatch(&instructions[4], &translations));
+
+        // Handler table embedded in the decoder object, addressed with scale 8.
+        let bytes = [
+            0x41, 0x8b, 0x41, 0x34, // mov eax, [r9+0x34]
+            0x4c, 0x89, 0xc1, // mov rcx, r8
+            0x4c, 0x89, 0xca, // mov rdx, r9
+            0x48, 0x83, 0xc4, 0x20, // add rsp, 0x20
+            0x5e, // pop rsi
+            0x49, 0xff, 0xa4, 0xc1, 0xb0, 0x00, 0x00, 0x00, // jmp [r9+rax*8+0xb0]
+        ];
+        let instructions = decode(&bytes);
+        assert_eq!(instructions.len(), 6);
+        let translations = wrap(&instructions[..5]);
+        assert!(is_runtime_handler_dispatch(&instructions[5], &translations));
+    }
+
+    #[test]
+    fn keeps_panicking_on_compiler_jump_tables() {
+        // lea rax, [rip+0x1000]; jmp qword ptr [rax+rcx*8]
+        let bytes = [
+            0x48, 0x8d, 0x05, 0x00, 0x10, 0x00, 0x00,
+            0xff, 0x24, 0xc8,
+        ];
+        let instructions = decode(&bytes);
+        assert_eq!(instructions.len(), 2);
+        let translations = wrap(&instructions[..1]);
+        assert!(!is_runtime_handler_dispatch(&instructions[1], &translations));
+
+        // Pre-scaled compiler table: lea rax, [rip+0x1000]; shl rcx, 4; jmp [rax+rcx]
+        let bytes = [
+            0x48, 0x8d, 0x05, 0x00, 0x10, 0x00, 0x00,
+            0x48, 0xc1, 0xe1, 0x04,
+            0xff, 0x24, 0x08,
+        ];
+        let instructions = decode(&bytes);
+        assert_eq!(instructions.len(), 3);
+        let translations = wrap(&instructions[..2]);
+        assert!(!is_runtime_handler_dispatch(&instructions[2], &translations));
+
+        // Copied table base: lea rdx, [rip+0x1000]; mov rax, rdx; jmp [rax+rcx*8]
+        let bytes = [
+            0x48, 0x8d, 0x15, 0x00, 0x10, 0x00, 0x00,
+            0x48, 0x89, 0xd0,
+            0xff, 0x24, 0xc8,
+        ];
+        let instructions = decode(&bytes);
+        assert_eq!(instructions.len(), 3);
+        let translations = wrap(&instructions[..2]);
+        assert!(!is_runtime_handler_dispatch(&instructions[2], &translations));
     }
 }
