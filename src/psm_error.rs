@@ -12,6 +12,8 @@ pub enum PSMError {
     IcedError(#[from] iced_x86::IcedError),
     #[error("Reserve Error: size={0}, alignment={1}")]
     ReserveError(u64, u64),
+    #[error("Symbol at RVA {rva:#X} is too large: size={size}, max={max}")]
+    SymbolTooLarge { rva: usize, size: usize, max: usize },
     #[error("Empty Translation Block")]
     EmptyTranslationBlock,
     #[error("Bad Relative Offset: rip={0}, target_rva={1}, offset={2}")]

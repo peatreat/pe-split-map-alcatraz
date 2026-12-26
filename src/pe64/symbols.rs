@@ -19,6 +19,10 @@ pub struct Symbol {
 /// symbols when unwind info is not available for them.
 const NEAR_REFERENCE_DISTANCE: usize = 0x100;
 
+/// Maximum size of any allocated symbol. Loader data pages are 4 KiB and a
+/// symbol may need up to 32 bytes of alignment padding in a fresh page.
+pub const MAX_SYMBOL_SIZE: usize = 0x1000 - 0x20;
+
 fn function_index(function_ranges: &[(usize, usize)], rva: usize) -> Option<usize> {
     function_ranges
         .binary_search_by(|&(start, end)| {
@@ -326,9 +330,14 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
                 }
 
                 if current_symbol.rva <= last_symbol.rva + last_symbol.size.unwrap_or(0) + 0x10 {
-                    // merge symbols by updating size
+                    // merge symbols by updating size, but never fuse across the
+                    // maximum mapped symbol size
                     let new_size = (current_symbol.rva + current_symbol.size.unwrap_or(0)) - last_symbol.rva;
-                    last_symbol.size = Some(new_size);
+                    if new_size <= MAX_SYMBOL_SIZE {
+                        last_symbol.size = Some(new_size);
+                    } else {
+                        merged_reloc_symbols.push(current_symbol.clone());
+                    }
                 } else {
                     merged_reloc_symbols.push(current_symbol.clone());
                 }
@@ -374,7 +383,9 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
             let section_end_rva = symbol_section.virtual_address + symbol_section.size();
 
             let calculated_size = next_rva.saturating_sub(*current_rva);
-            let new_size = calculated_size.min(section_end_rva.saturating_sub(*current_rva));
+            let new_size = calculated_size
+                .min(section_end_rva.saturating_sub(*current_rva))
+                .min(MAX_SYMBOL_SIZE);
 
             if new_size as u32 > current_symbol.max_operation_size {
                 sorted_symbols[i].1.max_operation_size = new_size as u32;
@@ -388,7 +399,9 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
             let symbol_section = pe.iter_find_section(|s| s.contains_rva(*last_rva)).unwrap();
             let section_end_rva = symbol_section.virtual_address + symbol_section.size();
 
-            let calculated_size = section_end_rva.saturating_sub(*last_rva);
+            let calculated_size = section_end_rva
+                .saturating_sub(*last_rva)
+                .min(MAX_SYMBOL_SIZE);
 
             last_symbol.max_operation_size = calculated_size as u32;
         }
@@ -406,6 +419,13 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
             if rva >= *last_rva && rva < (*last_rva + last_symbol.max_operation_size as usize) {
                 // overlapping, update size
                 let new_size = (rva + symbol.max_operation_size as usize).saturating_sub(*last_rva);
+                if new_size > MAX_SYMBOL_SIZE {
+                    return Err(PSMError::SymbolTooLarge {
+                        rva: *last_rva,
+                        size: new_size,
+                        max: MAX_SYMBOL_SIZE,
+                    });
+                }
                 if new_size as u32 > last_symbol.max_operation_size {
                     last_symbol.max_operation_size = new_size as u32;
                 }
@@ -460,16 +480,23 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
                 // address once (`lea`) and then indexes it at fixed offsets, so
                 // splitting the object from its interior makes every offset
                 // past the first field read unrelated memory.
+                let next_end_offset = next_rva
+                    .saturating_add(next_symbol.max_operation_size as usize)
+                    .saturating_sub(rva);
+                let fits_in_symbol = next_end_offset <= MAX_SYMBOL_SIZE;
+
                 if next_symbol.is_directory_symbol
                     && symbol_section.virtual_address == next_sym_section.virtual_address
                     && next_rva == rva + combined_size
+                    && fits_in_symbol
                 {
-                    combined_size = next_rva + next_symbol.max_operation_size as usize - rva;
+                    combined_size = next_end_offset;
                     j += 1;
                     continue;
                 }
 
-                let mergeable = !next_symbol.is_directory_symbol
+                let mergeable = fits_in_symbol
+                    && !next_symbol.is_directory_symbol
                     && symbol_section.virtual_address == next_sym_section.virtual_address
                     && (!next_symbol.is_ptr_reference
                         || next_refs_are_near(
@@ -502,7 +529,9 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
 
                     j += 1;
                 } else {
-                    combined_size = (next_rva - rva).min(section_end_rva - rva);
+                    combined_size = (next_rva - rva)
+                        .min(section_end_rva - rva)
+                        .min(MAX_SYMBOL_SIZE);
                     break;
                 }
             }
@@ -511,6 +540,14 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
                 // reached end, extend to last symbol
                 let (last_rva, last_symbol) = merged_symbols[j - 1];
                 combined_size = (last_rva + last_symbol.max_operation_size as usize) - rva;
+            }
+
+            if combined_size > MAX_SYMBOL_SIZE {
+                return Err(PSMError::SymbolTooLarge {
+                    rva,
+                    size: combined_size,
+                    max: MAX_SYMBOL_SIZE,
+                });
             }
 
             final_symbols.push((rva, Symbol {
@@ -527,9 +564,16 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
         }
     }
 
-    //for (rva, symbol) in final_symbols {
-    //    //println!("symbol rva: {:p} | end rva: {:p}", (rva as *const usize), (rva + symbol.max_operation_size as usize) as *const usize);
-    //}
+    // Never hand the mapper a symbol larger than a single data page.
+    for &(rva, symbol) in &final_symbols {
+        if symbol.max_operation_size as usize > MAX_SYMBOL_SIZE && !symbol.should_ignore {
+            return Err(PSMError::SymbolTooLarge {
+                rva,
+                size: symbol.max_operation_size as usize,
+                max: MAX_SYMBOL_SIZE,
+            });
+        }
+    }
 
     Ok(final_symbols)
 }
