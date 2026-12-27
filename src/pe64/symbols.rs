@@ -527,6 +527,9 @@ pub fn split_symbols(pe: &PE64, obfuscated: bool) -> Result<Vec<(usize, Symbol)>
                         }
                     }
 
+                    // Keep the tracked end in sync so a following directory
+                    // symbol can merge when it begins exactly at this end.
+                    combined_size = next_end_offset;
                     j += 1;
                 } else {
                     combined_size = (next_rva - rva)
