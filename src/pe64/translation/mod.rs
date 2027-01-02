@@ -120,6 +120,9 @@ impl Translation {
     ) -> Result<usize, iced_x86::IcedError> {
         match self {
             Translation::Near(near_translation) => near_translation.buffer_size(),
+            Translation::Jcc(jcc_translation) => {
+                jcc_translation.buffer_size(assume_jumps_are_near)
+            }
             _ => self
                 .buffer(assume_jumps_are_near)
                 .and_then(|buffer| Ok(buffer.len())),

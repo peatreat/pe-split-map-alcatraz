@@ -50,6 +50,21 @@ impl JCCTranslation {
         &mut self.mapped_va
     }
     
+    pub fn buffer_size(&self, assume_jumps_are_near: bool) -> Result<usize, iced_x86::IcedError> {
+        if !assume_jumps_are_near {
+            return Ok(self.buffer(false)?.len());
+        }
+
+        // Length does not depend on the resolved target; encode with a
+        // nearby placeholder so high mapped addresses cannot trigger a
+        // branch-distance error before resolution.
+        let mut jcc_instr = self.jcc_instruction.clone();
+        jcc_instr.as_near_branch();
+        jcc_instr.set_near_branch64(0);
+        let mut encoder = Encoder::new(64);
+        Ok(encoder.encode(&jcc_instr, 0)?)
+    }
+
     pub fn buffer(&self, assume_jumps_are_near: bool) -> Result<Vec<u8>, iced_x86::IcedError> {
         let mut encoder = Encoder::new(64);
 

@@ -85,7 +85,10 @@ impl TranslationBlock {
         for index in &self.translations {
             let translation = &mut all_translations[*index];
             *translation.mapped_mut() = reserved_va + offset;
-            offset += translation.buffer(assume_jumps_are_near)?.len() as u64;
+            // Compute the length without encoding unresolved branch targets:
+            // the real encoding happens in `buffer()` after all blocks have
+            // been resolved to their mapped addresses.
+            offset += translation.buffer_size(assume_jumps_are_near)? as u64;
         }
 
         Ok(())
@@ -100,5 +103,51 @@ impl TranslationBlock {
         }
 
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        heap::{Heap, HeapPage},
+        pe64::translation::{jcc::JCCTranslation, near::NearTranslation},
+    };
+    use iced_x86::{Decoder, DecoderOptions};
+
+    fn reserve_at_high_address(translation: Translation) {
+        let mut translations = vec![translation];
+        let mut block = TranslationBlock::new();
+        block.add_translation(0);
+        let mut heap = Heap::new(vec![HeapPage::new(0x7FF700000000, 0x7FF700001000)]);
+        block
+            .reserve(&mut translations, &mut heap, 0x10, true)
+            .expect("unresolved branch target must not be encoded while measuring size");
+        assert_eq!(translations[0].mapped(), 0x7FF700000000);
+    }
+
+    #[test]
+    fn near_branch_reserve_uses_size_not_unresolved_target() {
+        // jmp rel32 at RVA 0x1000 -> target RVA 0x1D6F
+        let mut decoder = Decoder::with_ip(
+            64,
+            &[0xE9, 0x6A, 0x0D, 0x00, 0x00],
+            0x1000,
+            DecoderOptions::NONE,
+        );
+        let instruction = decoder.decode();
+        reserve_at_high_address(Translation::Near(NearTranslation::new(instruction)));
+    }
+
+    #[test]
+    fn jcc_reserve_uses_size_not_unresolved_target() {
+        // jne rel32 at RVA 0x1000 -> target RVA 0x1D70
+        let mut decoder = Decoder::with_ip(
+            64,
+            &[0x0F, 0x85, 0x6A, 0x0D, 0x00, 0x00],
+            0x1000,
+            DecoderOptions::NONE,
+        );
+        let instruction = decoder.decode();
+        reserve_at_high_address(Translation::Jcc(JCCTranslation::new(instruction).unwrap()));
     }
 }
